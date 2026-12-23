@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: veer-computer-classes-vcc
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 60
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: VCC_DB_PATH
+        value: /var/data/vcc_portal.db
+      - key: VCC_UPLOADS_DIR
+        value: /var/data/uploads
+      - key: VCC_HTTPS
+        value: "1"
+      - key: VCC_ADMIN_EMAIL
+        value: veersir@vcc.in
+      - key: VCC_ADMIN_PASSWORD
+        sync: false
+      - key: VCC_SECRET_KEY
+        generateValue: true
+    disk:
+      name: vcc-data
+      mountPath: /var/data
+      sizeGB: 1
