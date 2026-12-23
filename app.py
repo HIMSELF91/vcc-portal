@@ -8,22 +8,29 @@ import sqlite3
 import time
 from datetime import datetime
 from functools import wraps
-from urllib.parse import quote, urlparse
+import urllib.error
+import urllib.request
+from urllib.parse import quote, urlencode, urlparse
 
 from flask import Flask, g, jsonify, request, send_from_directory, session
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
-DATA_DIR = os.path.join(BASE_DIR, "data")
+# Vercel serverless functions have a read-only filesystem except for /tmp,
+# so writable data must live there (it is ephemeral and resets on cold starts).
+IS_VERCEL = bool(os.environ.get("VERCEL"))
+DATA_DIR = os.path.join("/tmp", "vcc-data") if IS_VERCEL else os.path.join(BASE_DIR, "data")
 DB_PATH = os.environ.get("VCC_DB_PATH", os.path.join(DATA_DIR, "vcc_portal.db"))
 
 # Persistent uploads directory: uses VCC_UPLOADS_DIR if set, otherwise puts uploads
 # alongside DB_PATH (so mounting one disk at /var/data persists BOTH database & uploads!)
 _db_parent = os.path.dirname(os.path.abspath(DB_PATH))
-UPLOADS_DIR = os.environ.get(
-    "VCC_UPLOADS_DIR",
-    os.path.join(_db_parent, "uploads") if os.environ.get("VCC_DB_PATH") else os.path.join(STATIC_DIR, "uploads"),
-)
+if os.environ.get("VCC_UPLOADS_DIR"):
+    UPLOADS_DIR = os.environ["VCC_UPLOADS_DIR"]
+elif os.environ.get("VCC_DB_PATH") or IS_VERCEL:
+    UPLOADS_DIR = os.path.join(_db_parent, "uploads")
+else:
+    UPLOADS_DIR = os.path.join(STATIC_DIR, "uploads")
 
 os.makedirs(UPLOADS_DIR, exist_ok=True)
 os.makedirs(_db_parent, exist_ok=True)
@@ -32,7 +39,7 @@ app = Flask(__name__, static_folder=STATIC_DIR, static_url_path="")
 app.config["SECRET_KEY"] = os.environ.get("VCC_SECRET_KEY") or secrets.token_hex(32)
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-app.config["SESSION_COOKIE_SECURE"] = os.environ.get("VCC_HTTPS", "0") == "1"
+app.config["SESSION_COOKIE_SECURE"] = os.environ.get("VCC_HTTPS", "1" if IS_VERCEL else "0") == "1"
 app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024  # 5 MB upload limit
 
 ADMIN_EMAIL = os.environ.get("VCC_ADMIN_EMAIL", "veersir@vcc.in").strip().lower()
@@ -555,8 +562,47 @@ def save_uploaded_image(prefix: str, file_obj) -> str:
     if ext not in ALLOWED_IMAGE_EXT:
         raise ValueError("Allowed formats: PNG, JPG, JPEG, WEBP, GIF")
     fname = f"{prefix}-{secrets.token_hex(6)}{ext}"
+    if BLOB_TOKEN:
+        return upload_to_blob(f"vcc-uploads/{fname}", file_obj.read(), IMAGE_CONTENT_TYPES[ext])
     file_obj.save(os.path.join(UPLOADS_DIR, fname))
     return f"/uploads/{fname}"
+
+
+BLOB_TOKEN = os.environ.get("BLOB_READ_WRITE_TOKEN", "").strip()
+BLOB_API_URL = "https://vercel.com/api/blob/"
+IMAGE_CONTENT_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+
+def upload_to_blob(pathname: str, data: bytes, content_type: str) -> str:
+    # Mirrors the request made by @vercel/blob's put(); the store is public so the
+    # returned URL can be used directly in <img src>.
+    store_id = BLOB_TOKEN.split("_")[3] if BLOB_TOKEN.count("_") >= 3 else ""
+    req = urllib.request.Request(
+        f"{BLOB_API_URL}?{urlencode({'pathname': pathname})}",
+        data=data,
+        method="PUT",
+        headers={
+            "authorization": f"Bearer {BLOB_TOKEN}",
+            "x-api-version": "13",
+            "x-vercel-blob-store-id": store_id,
+            "x-vercel-blob-access": "public",
+            "x-add-random-suffix": "1",
+            "x-content-type": content_type,
+            "x-content-length": str(len(data)),
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read())["url"]
+    except (urllib.error.URLError, KeyError, ValueError) as e:
+        app.logger.error("Blob upload failed: %s", e)
+        raise ValueError("Image upload failed, please try again") from e
 
 
 @app.route("/api/bootstrap", methods=["GET"])
