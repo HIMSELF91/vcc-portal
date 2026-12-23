@@ -15,6 +15,6 @@ Local Run:
   Open http://127.0.0.1:5000
 
 Default Login Credentials:
-- Admin (Veer Sir): veersir@vcc.in / VeerSir@2026
+- Admin (Veer Sir): 
 - Demo Student 1:   rohan101 / Student@101
 - Demo Student 2:   priya102 / Student@102
