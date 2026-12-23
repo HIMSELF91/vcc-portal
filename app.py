@@ -14,16 +14,21 @@ from flask import Flask, g, jsonify, request, send_from_directory, session
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
-DATA_DIR = os.path.join(BASE_DIR, "data")
+# Vercel serverless functions have a read-only filesystem except for /tmp,
+# so writable data must live there (it is ephemeral and resets on cold starts).
+IS_VERCEL = bool(os.environ.get("VERCEL"))
+DATA_DIR = os.path.join("/tmp", "vcc-data") if IS_VERCEL else os.path.join(BASE_DIR, "data")
 DB_PATH = os.environ.get("VCC_DB_PATH", os.path.join(DATA_DIR, "vcc_portal.db"))
 
 # Persistent uploads directory: uses VCC_UPLOADS_DIR if set, otherwise puts uploads
 # alongside DB_PATH (so mounting one disk at /var/data persists BOTH database & uploads!)
 _db_parent = os.path.dirname(os.path.abspath(DB_PATH))
-UPLOADS_DIR = os.environ.get(
-    "VCC_UPLOADS_DIR",
-    os.path.join(_db_parent, "uploads") if os.environ.get("VCC_DB_PATH") else os.path.join(STATIC_DIR, "uploads"),
-)
+if os.environ.get("VCC_UPLOADS_DIR"):
+    UPLOADS_DIR = os.environ["VCC_UPLOADS_DIR"]
+elif os.environ.get("VCC_DB_PATH") or IS_VERCEL:
+    UPLOADS_DIR = os.path.join(_db_parent, "uploads")
+else:
+    UPLOADS_DIR = os.path.join(STATIC_DIR, "uploads")
 
 os.makedirs(UPLOADS_DIR, exist_ok=True)
 os.makedirs(_db_parent, exist_ok=True)
@@ -32,7 +37,7 @@ app = Flask(__name__, static_folder=STATIC_DIR, static_url_path="")
 app.config["SECRET_KEY"] = os.environ.get("VCC_SECRET_KEY") or secrets.token_hex(32)
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-app.config["SESSION_COOKIE_SECURE"] = os.environ.get("VCC_HTTPS", "0") == "1"
+app.config["SESSION_COOKIE_SECURE"] = os.environ.get("VCC_HTTPS", "1" if IS_VERCEL else "0") == "1"
 app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024  # 5 MB upload limit
 
 ADMIN_EMAIL = os.environ.get("VCC_ADMIN_EMAIL", "veersir@vcc.in").strip().lower()
