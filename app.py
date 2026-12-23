@@ -8,7 +8,9 @@ import sqlite3
 import time
 from datetime import datetime
 from functools import wraps
-from urllib.parse import quote, urlparse
+import urllib.error
+import urllib.request
+from urllib.parse import quote, urlencode, urlparse
 
 from flask import Flask, g, jsonify, request, send_from_directory, session
 
@@ -560,8 +562,47 @@ def save_uploaded_image(prefix: str, file_obj) -> str:
     if ext not in ALLOWED_IMAGE_EXT:
         raise ValueError("Allowed formats: PNG, JPG, JPEG, WEBP, GIF")
     fname = f"{prefix}-{secrets.token_hex(6)}{ext}"
+    if BLOB_TOKEN:
+        return upload_to_blob(f"vcc-uploads/{fname}", file_obj.read(), IMAGE_CONTENT_TYPES[ext])
     file_obj.save(os.path.join(UPLOADS_DIR, fname))
     return f"/uploads/{fname}"
+
+
+BLOB_TOKEN = os.environ.get("BLOB_READ_WRITE_TOKEN", "").strip()
+BLOB_API_URL = "https://vercel.com/api/blob/"
+IMAGE_CONTENT_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+
+def upload_to_blob(pathname: str, data: bytes, content_type: str) -> str:
+    # Mirrors the request made by @vercel/blob's put(); the store is public so the
+    # returned URL can be used directly in <img src>.
+    store_id = BLOB_TOKEN.split("_")[3] if BLOB_TOKEN.count("_") >= 3 else ""
+    req = urllib.request.Request(
+        f"{BLOB_API_URL}?{urlencode({'pathname': pathname})}",
+        data=data,
+        method="PUT",
+        headers={
+            "authorization": f"Bearer {BLOB_TOKEN}",
+            "x-api-version": "13",
+            "x-vercel-blob-store-id": store_id,
+            "x-vercel-blob-access": "public",
+            "x-add-random-suffix": "1",
+            "x-content-type": content_type,
+            "x-content-length": str(len(data)),
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read())["url"]
+    except (urllib.error.URLError, KeyError, ValueError) as e:
+        app.logger.error("Blob upload failed: %s", e)
+        raise ValueError("Image upload failed, please try again") from e
 
 
 @app.route("/api/bootstrap", methods=["GET"])
