@@ -4,7 +4,6 @@ import json
 import os
 import re
 import secrets
-import sqlite3
 import time
 from datetime import datetime
 from functools import wraps
@@ -13,6 +12,8 @@ import urllib.request
 from urllib.parse import quote, urlencode, urlparse
 
 from flask import Flask, g, jsonify, request, send_from_directory, session
+
+from db_compat import USE_POSTGRES, connect as db_connect
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
@@ -115,13 +116,9 @@ def make_art_svg(title: str, subtitle: str, c1: str, c2: str, tag: str = "VEER C
     return "data:image/svg+xml;charset=utf-8," + quote(svg)
 
 
-def get_db() -> sqlite3.Connection:
+def get_db():
     if "db" not in g:
-        conn = sqlite3.connect(DB_PATH, timeout=15)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        g.db = conn
+        g.db = db_connect(DB_PATH)
     return g.db
 
 
@@ -133,9 +130,8 @@ def close_db(exc=None):
 
 
 def init_db():
-    conn = sqlite3.connect(DB_PATH, timeout=15)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA foreign_keys=ON;")
+    conn = db_connect(DB_PATH)
+    conn.lock_for_init()
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS settings (
@@ -256,12 +252,12 @@ def init_db():
         """
     )
 
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(videos)").fetchall()}
+    cols = conn.table_columns("videos")
     if "thumbnail" not in cols:
         conn.execute("ALTER TABLE videos ADD COLUMN thumbnail TEXT NOT NULL DEFAULT ''")
     if "is_general" not in cols:
         conn.execute("ALTER TABLE videos ADD COLUMN is_general INTEGER NOT NULL DEFAULT 0")
-    rcols = {r[1] for r in conn.execute("PRAGMA table_info(reviews)").fetchall()}
+    rcols = conn.table_columns("reviews")
     if "approved" not in rcols:
         conn.execute("ALTER TABLE reviews ADD COLUMN approved INTEGER NOT NULL DEFAULT 1")
 
@@ -317,6 +313,7 @@ def init_db():
         }),
         "admin_email": ADMIN_EMAIL,
         "admin_password_hash": hash_password(ADMIN_PASSWORD),
+        "flask_secret_key": secrets.token_hex(32),
     }
     for k, v in defaults.items():
         conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (k, v))
@@ -482,7 +479,7 @@ def handle_500(err):
     return jsonify({"error": "Internal server error"}), 500
 
 
-def build_public_payload(db: sqlite3.Connection) -> dict:
+def build_public_payload(db) -> dict:
     rows = {r["key"]: r["value"] for r in db.execute("SELECT key, value FROM settings WHERE key IN ('theme','layout','site')")}
     subjects = [dict(r) for r in db.execute("SELECT id, name, description FROM subjects ORDER BY sort_order, rowid")]
     classes = [dict(r) for r in db.execute("SELECT id, title, category, batch, duration, description, image FROM classes ORDER BY sort_order, rowid")]
@@ -1126,7 +1123,7 @@ def api_backup():
 
 @app.route("/api/health", methods=["GET"])
 def api_health():
-    return jsonify({"ok": True, "db": os.path.exists(DB_PATH)})
+    return jsonify({"ok": True, "db": "postgres" if USE_POSTGRES else os.path.exists(DB_PATH)})
 
 
 
@@ -1140,6 +1137,23 @@ def serve_index():
 
 
 init_db()
+
+
+def _load_secret_key():
+    # Every serverless instance must sign sessions with the same key, otherwise
+    # admin logins are rejected by other instances and saves silently fail.
+    if os.environ.get("VCC_SECRET_KEY"):
+        return
+    conn = db_connect(DB_PATH)
+    try:
+        row = conn.execute("SELECT value FROM settings WHERE key = 'flask_secret_key'").fetchone()
+        if row:
+            app.config["SECRET_KEY"] = row["value"]
+    finally:
+        conn.close()
+
+
+_load_secret_key()
 
 
 
